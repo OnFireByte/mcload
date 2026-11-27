@@ -63,7 +63,12 @@ download "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
 # Verify against the release checksums when a sha256 tool is available. Missing
 # checksums are tolerated; a mismatch is fatal.
 if fetch "$base/checksums.txt" >"$tmp/checksums.txt" 2>/dev/null; then
-	want=$(awk -v a="$asset" '$2 == a { print $1 }' "$tmp/checksums.txt" | head -n 1)
+	# Entries look like "<sha256>  ./mcload_<ver>_<os>_<arch>.tar.gz".
+	want=$(awk -v a="$asset" '{
+		n = $2
+		sub(/^\.\//, "", n)
+		if (n == a) { print $1; exit }
+	}' "$tmp/checksums.txt")
 	if [ -n "$want" ]; then
 		got=""
 		if command -v sha256sum >/dev/null 2>&1; then
