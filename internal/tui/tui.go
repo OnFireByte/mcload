@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/onfirebyte/mchost/internal/curseforge"
 	"github.com/onfirebyte/mchost/internal/download"
@@ -159,7 +160,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.list.SetSize(msg.Width-4, maxInt(msg.Height-8, 5))
-		m.progress.Width = maxInt(msg.Width-8, 10)
+		m.progress.Width = m.contentWidth()
 		return m, nil
 	case resolvedMsg:
 		return m.onResolved(msg)
@@ -456,17 +457,46 @@ func (m *Model) View() string {
 }
 
 func (m *Model) box(parts ...string) string {
-	width := m.width
-	if width <= 0 {
-		width = 80
-	}
+	width := m.contentWidth()
 	var kept []string
 	for _, p := range parts {
 		if p != "" {
-			kept = append(kept, p)
+			kept = append(kept, truncate(p, width))
 		}
 	}
-	return lipgloss.NewStyle().Width(minInt(width, 90)).Padding(1, 2).Render(strings.Join(kept, "\n\n"))
+	return lipgloss.NewStyle().Width(m.boxWidth()).Padding(1, 2).Render(strings.Join(kept, "\n\n"))
+}
+
+// frameWidth is the total width the box may occupy, capped for readability.
+func (m *Model) frameWidth() int {
+	w := m.width
+	if w <= 0 {
+		w = 80
+	}
+	if w > 90 {
+		w = 90
+	}
+	return w
+}
+
+// contentWidth is the usable text width inside the box.
+func (m *Model) contentWidth() int {
+	return maxInt(m.frameWidth()-4, 1)
+}
+
+// boxWidth is the value to give lipgloss Width: it counts horizontal padding as
+// part of the width, so the padding must be added back.
+func (m *Model) boxWidth() int {
+	return m.contentWidth() + 4
+}
+
+// truncate clips every line to width so nothing can wrap mid-render.
+func truncate(s string, width int) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, width, "…")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func header(s string) string { return headerStyle.Render(s) }
@@ -542,13 +572,6 @@ func mustGetwd() string {
 		return wd
 	}
 	return "."
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func maxInt(a, b int) int {
