@@ -78,8 +78,16 @@ if fetch "$base/checksums.txt" >"$tmp/checksums.txt" 2>/dev/null; then
 fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"
-[ -f "$tmp/$BIN" ] || die "$asset does not contain $BIN"
-chmod +x "$tmp/$BIN"
+
+# Newer archives contain a plain "mcload"; v0.1.0 archives stored the binary
+# under its asset name, so fall back to the first matching executable file.
+src="$tmp/$BIN"
+if [ ! -f "$src" ]; then
+	src=$(find "$tmp" -maxdepth 1 -type f -name "${BIN}*" \
+		! -name '*.tar.gz' ! -name '*.zip' | head -n 1)
+fi
+[ -n "${src:-}" ] && [ -f "$src" ] || die "$asset does not contain $BIN"
+chmod +x "$src"
 
 dir="${MCLOAD_INSTALL_DIR:-}"
 if [ -z "$dir" ]; then
@@ -90,7 +98,7 @@ if [ -z "$dir" ]; then
 	fi
 fi
 mkdir -p "$dir"
-cp "$tmp/$BIN" "$dir/$BIN"
+cp "$src" "$dir/$BIN"
 chmod +x "$dir/$BIN"
 
 info "Installed $BIN $ver to $dir/$BIN"
