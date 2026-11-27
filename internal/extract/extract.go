@@ -1,5 +1,4 @@
-// Package extract unpacks zip archives into a target directory, guarding
-// against path traversal.
+// Package extract unpacks zip archives into a target directory.
 package extract
 
 import (
@@ -7,24 +6,33 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
-	"strings"
 )
 
-// Archive extracts the zip at path into dest, overwriting existing files.
-func Archive(path, dest string) error {
-	r, err := zip.OpenReader(path)
+// Archive extracts the zip at zipPath into dest, overwriting existing files.
+//
+// Writes go through an os.Root, so no entry can escape dest: absolute paths,
+// ".." elements, Windows device names and symbolic links that point outside the
+// target are all rejected.
+func Archive(zipPath, dest string) error {
+	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
 
-	root, err := filepath.Abs(dest)
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
+
 	for _, f := range r.File {
-		if err := extractFile(f, root); err != nil {
+		if err := extractFile(root, f); err != nil {
 			return err
 		}
 	}
@@ -40,20 +48,31 @@ func Validate(path string) error {
 	return r.Close()
 }
 
-func extractFile(f *zip.File, root string) error {
-	target, err := safePath(root, f.Name)
-	if err != nil {
-		return err
-	}
-	if f.FileInfo().IsDir() {
-		return os.MkdirAll(target, 0o755)
-	}
-	if f.Mode()&os.ModeSymlink != 0 {
-		// Skip symlinks: creating them from an untrusted archive is unsafe.
+func extractFile(root *os.Root, f *zip.File) error {
+	// Normalize the archive's slash-separated name; "." is the root directory
+	// entry that some archivers emit.
+	name := path.Clean(f.Name)
+	if name == "." {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
+	// Localize rejects non-local paths (absolute, ".."), names the host OS
+	// cannot represent, and Windows reserved names such as NUL.
+	rel, err := filepath.Localize(name)
+	if err != nil {
+		return fmt.Errorf("unsafe path in archive: %q", f.Name)
+	}
+
+	if f.FileInfo().IsDir() {
+		return root.MkdirAll(rel, 0o755)
+	}
+	if f.Mode()&os.ModeSymlink != 0 {
+		// Creating symlinks from an untrusted archive is unsafe.
+		return nil
+	}
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 
 	rc, err := f.Open()
@@ -63,7 +82,7 @@ func extractFile(f *zip.File, root string) error {
 	defer rc.Close()
 
 	mode := f.Mode().Perm() | 0o600
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	out, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
@@ -72,24 +91,4 @@ func extractFile(f *zip.File, root string) error {
 		return err
 	}
 	return out.Close()
-}
-
-// safePath joins name onto root, rejecting absolute paths and any entry that
-// would escape root.
-func safePath(root, name string) (string, error) {
-	// Reject names that are absolute on any platform, not just the host's:
-	// a "/" or "\" prefix, a Windows drive letter, or an escaping "..".
-	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) {
-		return "", fmt.Errorf("unsafe path in archive: %q", name)
-	}
-	cleaned := filepath.Clean(filepath.FromSlash(name))
-	if filepath.IsAbs(cleaned) || filepath.VolumeName(cleaned) != "" ||
-		cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("unsafe path in archive: %q", name)
-	}
-	target := filepath.Join(root, cleaned)
-	if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
-		return "", fmt.Errorf("unsafe path in archive: %q", name)
-	}
-	return target, nil
 }

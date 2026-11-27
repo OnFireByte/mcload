@@ -89,8 +89,9 @@ e.g. `society-sunlit-valley-4.2.2`.
 2. Fetches every release and keeps only those that report a server pack.
 3. Fetches the selected release's additional files and picks the server pack.
 4. Downloads it, verifying the byte count against CurseForge's metadata.
-5. Validates the archive, then extracts it into the chosen directory,
-   overwriting existing files and refusing entries that escape the target.
+5. Validates the archive, then extracts it into the chosen directory through an
+   `os.Root` sandbox — overwriting existing files and refusing anything that
+   would escape the target, including via an existing symbolic link.
 6. Deletes the downloaded archive on success.
 
 Progress renders inline, installer style: completed steps stay in your

@@ -7,39 +7,17 @@ import (
 	"testing"
 )
 
-func TestSafePath(t *testing.T) {
-	root := filepath.Clean(t.TempDir())
-
-	if _, err := safePath(root, "../escape.txt"); err == nil {
-		t.Fatal("expected traversal to be rejected")
-	}
-	if _, err := safePath(root, "/abs.txt"); err == nil {
-		t.Fatal("expected absolute path to be rejected")
-	}
-	got, err := safePath(root, "mods/foo.jar")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if want := filepath.Join(root, "mods", "foo.jar"); got != want {
-		t.Fatalf("safePath = %q, want %q", got, want)
-	}
-}
-
-func TestArchive(t *testing.T) {
-	dir := t.TempDir()
-	zipPath := filepath.Join(dir, "pack.zip")
+func writeZip(t *testing.T, name string, entries map[string]string) string {
+	t.Helper()
+	zipPath := filepath.Join(t.TempDir(), name)
 
 	f, err := os.Create(zipPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	entries := map[string]string{
-		"server.properties": "motd=hi\n",
-		"mods/example.jar":  "jar-bytes",
-	}
-	for name, body := range entries {
-		w, err := zw.Create(name)
+	for entry, body := range entries {
+		w, err := zw.Create(entry)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,9 +28,20 @@ func TestArchive(t *testing.T) {
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return zipPath
+}
 
-	dest := filepath.Join(dir, "out")
+func TestArchive(t *testing.T) {
+	entries := map[string]string{
+		"server.properties": "motd=hi\n",
+		"mods/example.jar":  "jar-bytes",
+	}
+	zipPath := writeZip(t, "pack.zip", entries)
+
+	dest := filepath.Join(t.TempDir(), "out")
 	if err := Archive(zipPath, dest); err != nil {
 		t.Fatalf("Archive: %v", err)
 	}
@@ -68,17 +57,57 @@ func TestArchive(t *testing.T) {
 }
 
 func TestArchiveRejectsTraversal(t *testing.T) {
-	dir := t.TempDir()
-	zipPath := filepath.Join(dir, "evil.zip")
+	base := t.TempDir()
+	zipPath := writeZip(t, "evil.zip", map[string]string{"../escape.txt": "nope"})
+	dest := filepath.Join(base, "out")
 
-	f, _ := os.Create(zipPath)
-	zw := zip.NewWriter(f)
-	w, _ := zw.Create("../escape.txt")
-	w.Write([]byte("nope"))
-	zw.Close()
-	f.Close()
-
-	if err := Archive(zipPath, filepath.Join(dir, "out")); err == nil {
+	if err := Archive(zipPath, dest); err == nil {
 		t.Fatal("expected traversal entry to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(base, "escape.txt")); err == nil {
+		t.Fatal("file escaped the target directory")
+	}
+}
+
+func TestArchiveRejectsAbsolutePath(t *testing.T) {
+	zipPath := writeZip(t, "abs.zip", map[string]string{"/abs.txt": "nope"})
+	if err := Archive(zipPath, t.TempDir()); err == nil {
+		t.Fatal("expected absolute entry to be rejected")
+	}
+}
+
+// TestArchiveRejectsSymlinkEscape covers the gap a lexical check misses: the
+// target already contains a symlink pointing outside, and an archive entry
+// writes through it.
+func TestArchiveRejectsSymlinkEscape(t *testing.T) {
+	outside := t.TempDir()
+	dest := t.TempDir()
+
+	link := filepath.Join(dest, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	zipPath := writeZip(t, "link.zip", map[string]string{"link/evil.txt": "nope"})
+	if err := Archive(zipPath, dest); err == nil {
+		t.Fatal("expected write through an outward symlink to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "evil.txt")); err == nil {
+		t.Fatal("write escaped through the symlink")
+	}
+}
+
+func TestValidate(t *testing.T) {
+	zipPath := writeZip(t, "ok.zip", map[string]string{"a.txt": "a"})
+	if err := Validate(zipPath); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	notZip := filepath.Join(t.TempDir(), "not.zip")
+	if err := os.WriteFile(notZip, []byte("definitely not a zip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(notZip); err == nil {
+		t.Fatal("expected non-zip to fail validation")
 	}
 }
