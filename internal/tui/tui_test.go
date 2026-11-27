@@ -8,7 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/onfirebyte/mchost/internal/curseforge"
+	"github.com/onfirebyte/mcload/internal/curseforge"
 )
 
 func sampleFiles() []curseforge.File {

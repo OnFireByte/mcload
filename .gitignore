@@ -2,5 +2,5 @@
 *.part
 *.zip
 
-# Server packs extracted by running mchost inside this repo
+# Server packs extracted by running mcload inside this repo
 /*-server/

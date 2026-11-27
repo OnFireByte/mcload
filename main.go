@@ -6,7 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/onfirebyte/mchost/internal/tui"
+	"github.com/onfirebyte/mcload/internal/tui"
 )
 
 func main() {
@@ -20,7 +20,7 @@ func main() {
 	m.SetProgram(p)
 
 	if _, err := p.Run(); err != nil {
-		fmt.Fprintln(os.Stderr, "mchost:", err)
+		fmt.Fprintln(os.Stderr, "mcload:", err)
 		os.Exit(1)
 	}
 	if err := m.Err(); err != nil {

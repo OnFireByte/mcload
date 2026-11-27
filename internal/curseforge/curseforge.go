@@ -17,7 +17,7 @@ import (
 const (
 	apiBase     = "https://www.curseforge.com/api/v1"
 	cfwidgetURL = "https://api.cfwidget.com"
-	userAgent   = "mchost/0.1 (+https://github.com/onfirebyte/mchost)"
+	userAgent   = "mcload/0.1 (+https://github.com/onfirebyte/mcload)"
 	pageSize    = 50
 	maxPages    = 100
 )

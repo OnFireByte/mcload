@@ -1,4 +1,4 @@
-module github.com/onfirebyte/mchost
+module github.com/onfirebyte/mcload
 
 go 1.27.4
 

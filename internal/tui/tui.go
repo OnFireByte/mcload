@@ -1,4 +1,4 @@
-// Package tui presents mchost's interactive front end. All CurseForge,
+// Package tui presents mcload's interactive front end. All CurseForge,
 // download, and extraction work lives in the sibling packages; this package
 // only orchestrates them and renders.
 //
@@ -21,9 +21,9 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/onfirebyte/mchost/internal/curseforge"
-	"github.com/onfirebyte/mchost/internal/download"
-	"github.com/onfirebyte/mchost/internal/extract"
+	"github.com/onfirebyte/mcload/internal/curseforge"
+	"github.com/onfirebyte/mcload/internal/download"
+	"github.com/onfirebyte/mcload/internal/extract"
 )
 
 type stage int
@@ -478,7 +478,7 @@ func (m *Model) view() string {
 	switch m.stage {
 	case stageInput:
 		return strings.Join([]string{
-			titleStyle.Render("mchost — CurseForge server packs"),
+			titleStyle.Render("mcload — CurseForge server packs"),
 			"",
 			"Paste a modpack URL, slug, or project id:",
 			m.input.View(),

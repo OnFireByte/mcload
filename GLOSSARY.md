@@ -1,6 +1,6 @@
-# mchost
+# mcload
 
-mchost installs the dedicated-server distribution of CurseForge-hosted Minecraft
+mcload installs the dedicated-server distribution of CurseForge-hosted Minecraft
 modpacks. This glossary fixes the vocabulary the code and docs share.
 
 ## Language

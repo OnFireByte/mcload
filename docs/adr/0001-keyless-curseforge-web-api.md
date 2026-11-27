@@ -1,6 +1,6 @@
 # Use CurseForge's keyless web API instead of the official keyed API
 
-To list a **Modpack**'s files and locate its **Server Packs**, mchost calls the
+To list a **Modpack**'s files and locate its **Server Packs**, mcload calls the
 undocumented, unauthenticated endpoints under
 `https://www.curseforge.com/api/v1/...` (`files`, `additional-files`,
 `download`) plus `api.cfwidget.com` for slug→id resolution. The official
