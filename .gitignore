@@ -1,3 +1,6 @@
 /bin/
 *.part
 *.zip
+
+# Server packs extracted by running mchost inside this repo
+/*-server/

@@ -116,6 +116,19 @@ func TestSizeSuffixWidthIsStable(t *testing.T) {
 	}
 }
 
+func TestSelectRowsShowDateOnly(t *testing.T) {
+	m := selectModel(80)
+	m.filter = "4.2"
+	m.refilter()
+	view := m.View()
+	if strings.Contains(view, "MB") {
+		t.Errorf("version rows should not show a size before selection:\n%s", view)
+	}
+	if !strings.Contains(view, "2026-11-24") {
+		t.Errorf("version rows should show the release date:\n%s", view)
+	}
+}
+
 func TestTypingFiltersWithoutSlash(t *testing.T) {
 	m := selectModel(80)
 	if len(m.filtered) != 3 {

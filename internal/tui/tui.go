@@ -538,7 +538,7 @@ func (m *Model) rowLine(f curseforge.File, selected bool, width int) string {
 	if selected {
 		prefix = "> "
 	}
-	meta := fmt.Sprintf("%10s  %s", humanSize(f.FileLength), f.DateCreated.Format("2006-01-02"))
+	meta := f.DateCreated.Format("2006-01-02")
 	nameWidth := maxInt(width-ansi.StringWidth(prefix)-ansi.StringWidth(meta)-2, 8)
 	name := truncate(f.DisplayName, nameWidth)
 	line := prefix + padRight(name, nameWidth) + "  " + meta
