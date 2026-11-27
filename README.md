@@ -23,11 +23,32 @@ type to filter · ↑/↓ select · enter confirm · esc clears filter
 
 ## Install
 
+Linux and macOS, no Go toolchain needed:
+
 ```sh
-go install github.com/onfirebyte/mcload@latest
+curl -fsSL https://raw.githubusercontent.com/OnFireByte/mcload/main/install.sh | sh
 ```
 
-Or build from source (Go 1.27.4+, as pinned in `go.mod`):
+The script picks the right binary for your OS and architecture, verifies it
+against the release's `checksums.txt`, and installs to `/usr/local/bin` when
+writable, otherwise `~/.local/bin`. Override either:
+
+```sh
+MCLOAD_VERSION=v0.1.0 MCLOAD_INSTALL_DIR="$HOME/bin" \
+  curl -fsSL https://raw.githubusercontent.com/OnFireByte/mcload/main/install.sh | sh
+```
+
+Prebuilt archives are also on the
+[releases page](https://github.com/OnFireByte/mcload/releases): Linux and macOS
+`amd64`/`arm64` (`.tar.gz`), Windows `amd64` (`.zip`).
+
+With a Go toolchain (1.27.4+):
+
+```sh
+go install github.com/OnFireByte/mcload@latest
+```
+
+Or build from source:
 
 ```sh
 go build -o bin/mcload .        # bin/mcload.exe on Windows
@@ -114,3 +135,16 @@ The TUI is deliberately thin — swap it out and the three packages below it sti
 work.
 
 Terminology used by the code and docs is defined in [`GLOSSARY.md`](GLOSSARY.md).
+
+### Releasing
+
+Pushing a `v*` tag builds Linux/macOS/Windows binaries and publishes them with
+checksums:
+
+```sh
+git tag v0.1.0
+git push origin main --tags
+```
+
+`install.sh` reads the latest release from the GitHub API, so no update is
+needed after a tag.
