@@ -1,6 +1,9 @@
 // Package tui presents mchost's interactive front end. All CurseForge,
 // download, and extraction work lives in the sibling packages; this package
 // only orchestrates them and renders.
+//
+// The program renders inline, like a typical installer: completed steps are
+// printed permanently above, and only the active prompt is redrawn in place.
 package tui
 
 import (
@@ -8,11 +11,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
-	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/progress"
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -27,15 +30,13 @@ type stage int
 
 const (
 	stageInput stage = iota
-	stageListing
+	stageResolving
 	stageSelect
 	stageFetching
 	stageTarget
 	stageSubdir
 	stageDownload
-	stageExtract
-	stageDone
-	stageError
+	stageExtracting
 )
 
 // Model is the bubbletea model driving the whole flow.
@@ -48,24 +49,30 @@ type Model struct {
 	pendingRef string
 
 	input    textinput.Model
-	list     list.Model
-	spinner  spinner.Model
-	progress progress.Model
 	subdir   textinput.Model
+	progress progress.Model
 
-	selected curseforge.File
-	server   curseforge.File
-	dest     string
-	zipPath  string
+	all        []curseforge.File
+	filtered   []curseforge.File
+	filter     string
+	cursor     int
+	offset     int
+	totalFiles int
+
+	selected     curseforge.File
+	server       curseforge.File
+	targetCursor int
+	dest         string
+	zipPath      string
 
 	downloaded    int64
 	downloadTotal int64
+	downloadStart time.Time
 
 	width  int
 	height int
 
-	err    error
-	result string
+	err error
 }
 
 // New builds a Model. When ref is empty the user is prompted for it.
@@ -73,33 +80,22 @@ func New(ref string) *Model {
 	in := textinput.New()
 	in.Placeholder = "https://www.curseforge.com/minecraft/modpacks/<slug>"
 	in.CharLimit = 0
+	in.Prompt = "> "
 	in.Focus()
-
-	sp := spinner.New()
-	sp.Spinner = spinner.Dot
-
-	pr := progress.New(progress.WithDefaultGradient())
 
 	sd := textinput.New()
 	sd.CharLimit = 0
-
-	l := list.New(nil, list.NewDefaultDelegate(), 0, 0)
-	l.Title = "Server packs"
-	l.SetShowStatusBar(false)
-	l.SetFilteringEnabled(true)
-	l.SetShowHelp(true)
+	sd.Prompt = "> "
 
 	m := &Model{
 		stage:      stageInput,
 		pendingRef: strings.TrimSpace(ref),
 		input:      in,
-		spinner:    sp,
-		progress:   pr,
 		subdir:     sd,
-		list:       l,
+		progress:   progress.New(progress.WithDefaultGradient()),
 	}
 	if m.pendingRef != "" {
-		m.stage = stageListing
+		m.stage = stageResolving
 	}
 	return m
 }
@@ -107,30 +103,23 @@ func New(ref string) *Model {
 // SetProgram records the running program so background work can push progress.
 func (m *Model) SetProgram(p *tea.Program) { m.program = p }
 
+// Err reports the error that ended the run, if any.
+func (m *Model) Err() error { return m.err }
+
 func (m *Model) Init() tea.Cmd {
 	m.client = curseforge.NewClient()
-	if m.stage == stageListing {
-		return tea.Batch(m.spinner.Tick, resolveCmd(m.client, m.pendingRef))
+	if m.stage == stageResolving {
+		return tea.Batch(tea.Println(status("Resolving "+m.pendingRef+"…")), resolveCmd(m.client, m.pendingRef))
 	}
 	return textinput.Blink
-}
-
-func (m *Model) refString() string {
-	if m.ref.Slug != "" {
-		return m.ref.Slug
-	}
-	if m.ref.HasID {
-		return fmt.Sprintf("%d", m.ref.ModID)
-	}
-	return ""
 }
 
 // --- messages ---
 
 type resolvedMsg struct {
-	ref      curseforge.Reference
-	versions []curseforge.File
-	err      error
+	ref   curseforge.Reference
+	files []curseforge.File
+	err   error
 }
 
 type serverPackMsg struct {
@@ -143,6 +132,7 @@ type progressMsg struct{ written, total int64 }
 
 type downloadDoneMsg struct {
 	zipPath string
+	elapsed time.Duration
 	err     error
 }
 
@@ -159,8 +149,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		m.list.SetSize(msg.Width-4, maxInt(msg.Height-8, 5))
-		m.progress.Width = m.contentWidth()
+		m.input.Width = maxInt(m.contentWidth()-4, 10)
+		m.subdir.Width = maxInt(m.contentWidth()-4, 10)
+		if m.stage == stageDownload {
+			m.resizeProgress()
+		}
 		return m, nil
 	case resolvedMsg:
 		return m.onResolved(msg)
@@ -173,10 +166,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.onDownloadDone(msg)
 	case extractDoneMsg:
 		return m.onExtractDone(msg)
-	case spinner.TickMsg:
-		var cmd tea.Cmd
-		m.spinner, cmd = m.spinner.Update(msg)
-		return m, cmd
 	}
 
 	switch m.stage {
@@ -188,10 +177,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateTarget(msg)
 	case stageSubdir:
 		return m.updateSubdir(msg)
-	case stageDone, stageError:
-		if _, ok := msg.(tea.KeyMsg); ok {
-			return m, tea.Quit
-		}
 	}
 	return m, nil
 }
@@ -202,8 +187,8 @@ func (m *Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if ref == "" {
 			return m, nil
 		}
-		m.stage = stageListing
-		return m, tea.Batch(m.spinner.Tick, resolveCmd(m.client, ref))
+		m.stage = stageResolving
+		return m, tea.Batch(tea.Println(status("Resolving "+ref+"…")), resolveCmd(m.client, ref))
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
@@ -211,21 +196,48 @@ func (m *Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) updateSelect(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if k, ok := msg.(tea.KeyMsg); ok && m.list.FilterState() != list.Filtering {
-		switch k.String() {
-		case "enter":
-			if it, ok := m.list.SelectedItem().(item); ok {
-				m.selected = it.f
-				m.stage = stageFetching
-				return m, tea.Batch(m.spinner.Tick, fetchServerPackCmd(m.client, m.ref.ModID, it.f.ID))
-			}
-		case "q":
-			return m, tea.Quit
-		}
+	k, ok := msg.(tea.KeyMsg)
+	if !ok {
+		return m, nil
 	}
-	var cmd tea.Cmd
-	m.list, cmd = m.list.Update(msg)
-	return m, cmd
+	switch k.Type {
+	case tea.KeyUp, tea.KeyCtrlP:
+		m.moveCursor(-1)
+	case tea.KeyDown, tea.KeyCtrlN:
+		m.moveCursor(1)
+	case tea.KeyEnter:
+		if len(m.filtered) == 0 {
+			return m, nil
+		}
+		f := m.filtered[m.cursor]
+		m.selected = f
+		m.stage = stageFetching
+		return m, tea.Batch(
+			tea.Println(status("Looking up the server pack for "+f.DisplayName+"…")),
+			fetchServerPackCmd(m.client, m.ref.ModID, f.ID),
+		)
+	case tea.KeyEsc:
+		if m.filter != "" {
+			m.filter = ""
+			m.cursor, m.offset = 0, 0
+			m.refilter()
+			return m, nil
+		}
+		return m, tea.Quit
+	case tea.KeyBackspace:
+		if r := []rune(m.filter); len(r) > 0 {
+			m.filter = string(r[:len(r)-1])
+			m.cursor, m.offset = 0, 0
+			m.refilter()
+		}
+	case tea.KeySpace:
+		m.filter += " "
+		m.refilter()
+	case tea.KeyRunes:
+		m.filter += string(k.Runes)
+		m.refilter()
+	}
+	return m, nil
 }
 
 func (m *Model) updateTarget(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -234,49 +246,105 @@ func (m *Model) updateTarget(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch k.String() {
-	case "1", "enter":
+	case "up", "k":
+		m.targetCursor = 0
+	case "down", "j":
+		m.targetCursor = 1
+	case "1":
 		return m.startDownload(mustGetwd())
 	case "2":
 		m.stage = stageSubdir
 		m.subdir.Focus()
 		return m, textinput.Blink
-	case "q":
+	case "enter":
+		if m.targetCursor == 0 {
+			return m.startDownload(mustGetwd())
+		}
+		m.stage = stageSubdir
+		m.subdir.Focus()
+		return m, textinput.Blink
+	case "esc", "q":
 		return m, tea.Quit
 	}
 	return m, nil
 }
 
 func (m *Model) updateSubdir(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if k, ok := msg.(tea.KeyMsg); ok && k.String() == "enter" {
-		name := strings.TrimSpace(m.subdir.Value())
-		if name == "" {
-			name = m.subdir.Placeholder
+	if k, ok := msg.(tea.KeyMsg); ok {
+		switch k.String() {
+		case "enter":
+			name := strings.TrimSpace(m.subdir.Value())
+			if name == "" {
+				name = m.subdir.Placeholder
+			}
+			return m.startDownload(filepath.Join(mustGetwd(), sanitize(name)))
+		case "esc":
+			m.stage = stageTarget
+			m.subdir.Blur()
+			return m, nil
 		}
-		return m.startDownload(filepath.Join(mustGetwd(), sanitize(name)))
 	}
 	var cmd tea.Cmd
 	m.subdir, cmd = m.subdir.Update(msg)
 	return m, cmd
 }
 
+func (m *Model) moveCursor(delta int) {
+	if len(m.filtered) == 0 {
+		return
+	}
+	m.cursor += delta
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	if m.cursor > len(m.filtered)-1 {
+		m.cursor = len(m.filtered) - 1
+	}
+	m.ensureCursorVisible()
+}
+
+func (m *Model) ensureCursorVisible() {
+	vis := m.visibleItems()
+	if m.cursor < m.offset {
+		m.offset = m.cursor
+	}
+	if m.cursor >= m.offset+vis {
+		m.offset = m.cursor - vis + 1
+	}
+	if m.offset < 0 {
+		m.offset = 0
+	}
+}
+
+func (m *Model) refilter() {
+	q := strings.ToLower(strings.TrimSpace(m.filter))
+	m.filtered = m.filtered[:0]
+	for _, f := range m.all {
+		if q == "" || strings.Contains(strings.ToLower(f.FileName+" "+f.DisplayName), q) {
+			m.filtered = append(m.filtered, f)
+		}
+	}
+	if m.cursor > len(m.filtered)-1 {
+		m.cursor = maxInt(len(m.filtered)-1, 0)
+	}
+	m.ensureCursorVisible()
+}
+
 func (m *Model) onResolved(msg resolvedMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		return m.fail(msg.err)
 	}
-	versions := curseforge.WithServerPack(msg.versions)
+	versions := curseforge.WithServerPack(msg.files)
 	if len(versions) == 0 {
 		return m.fail(fmt.Errorf("no files with a server pack were found for this modpack"))
 	}
 	m.ref = msg.ref
-	items := make([]list.Item, len(versions))
-	for i, f := range versions {
-		items[i] = item{f: f}
-	}
-	m.list.SetItems(items)
-	m.list.ResetSelected()
-	m.list.Title = "Server packs — " + m.refString()
+	m.all = versions
+	m.totalFiles = len(msg.files)
+	m.filter, m.cursor, m.offset = "", 0, 0
+	m.refilter()
 	m.stage = stageSelect
-	return m, nil
+	return m, tea.Println(success(fmt.Sprintf("Found %d of %d versions with a server pack.", len(versions), m.totalFiles)))
 }
 
 func (m *Model) onServerPack(msg serverPackMsg) (tea.Model, tea.Cmd) {
@@ -287,26 +355,28 @@ func (m *Model) onServerPack(msg serverPackMsg) (tea.Model, tea.Cmd) {
 		return m.fail(fmt.Errorf("no server pack file found for %s", m.selected.DisplayName))
 	}
 	m.server = msg.file
+	m.targetCursor = 0
 	m.subdir.Placeholder = defaultDirName(m.ref, m.selected, m.server)
 	m.stage = stageTarget
-	return m, nil
+	return m, tea.Println(success(fmt.Sprintf("Server pack: %s (%s)", m.server.FileName, humanSize(m.server.FileLength))))
 }
 
 func (m *Model) onDownloadDone(msg downloadDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		return m.fail(msg.err)
 	}
-	m.stage = stageExtract
-	return m, tea.Batch(m.spinner.Tick, extractCmd(msg.zipPath, m.dest))
+	m.stage = stageExtracting
+	return m, tea.Batch(
+		tea.Println(success(fmt.Sprintf("Downloaded %s in %s.", humanSize(m.server.FileLength), msg.elapsed.Round(time.Second)))),
+		extractCmd(msg.zipPath, m.dest),
+	)
 }
 
 func (m *Model) onExtractDone(msg extractDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		return m.fail(msg.err)
 	}
-	m.result = msg.dest
-	m.stage = stageDone
-	return m, nil
+	return m, tea.Sequence(tea.Println(success("Installed into "+msg.dest)), tea.Quit)
 }
 
 func (m *Model) startDownload(dest string) (tea.Model, tea.Cmd) {
@@ -317,16 +387,20 @@ func (m *Model) startDownload(dest string) (tea.Model, tea.Cmd) {
 	m.zipPath = filepath.Join(dest, m.server.FileName)
 	m.downloaded = 0
 	m.downloadTotal = m.server.FileLength
+	m.downloadStart = time.Now()
 	m.stage = stageDownload
+	m.resizeProgress()
 
 	urls := curseforge.DownloadURLs(m.ref.ModID, m.server.ID, m.server.FileName)
-	return m, downloadCmd(m.program, urls, m.zipPath, m.server.FileLength)
+	return m, tea.Batch(
+		tea.Println(status("Downloading "+m.server.FileName+"…")),
+		downloadCmd(m.program, urls, m.zipPath, m.server.FileLength, m.downloadStart),
+	)
 }
 
 func (m *Model) fail(err error) (tea.Model, tea.Cmd) {
 	m.err = err
-	m.stage = stageError
-	return m, nil
+	return m, tea.Sequence(tea.Println(errorLine(err.Error())), tea.Quit)
 }
 
 // --- commands ---
@@ -342,7 +416,7 @@ func resolveCmd(c *curseforge.Client, ref string) tea.Cmd {
 		if err != nil {
 			return resolvedMsg{err: err}
 		}
-		return resolvedMsg{ref: r, versions: files}
+		return resolvedMsg{ref: r, files: files}
 	}
 }
 
@@ -357,14 +431,14 @@ func fetchServerPackCmd(c *curseforge.Client, modID, fileID int64) tea.Cmd {
 	}
 }
 
-func downloadCmd(p *tea.Program, urls []string, dest string, expect int64) tea.Cmd {
+func downloadCmd(p *tea.Program, urls []string, dest string, expect int64, start time.Time) tea.Cmd {
 	return func() tea.Msg {
 		err := download.Download(context.Background(), urls, dest, expect, func(written, total int64) {
 			if p != nil {
 				p.Send(progressMsg{written: written, total: total})
 			}
 		})
-		return downloadDoneMsg{zipPath: dest, err: err}
+		return downloadDoneMsg{zipPath: dest, elapsed: time.Since(start), err: err}
 	}
 }
 
@@ -384,91 +458,146 @@ func extractCmd(zipPath, dest string) tea.Cmd {
 // --- view ---
 
 var (
-	headerStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
-	helpStyle    = lipgloss.NewStyle().Faint(true)
-	errorStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
-	successStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))
+	titleStyle = lipgloss.NewStyle().Bold(true)
+	dimStyle   = lipgloss.NewStyle().Faint(true)
+	okStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("82"))
+	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
+	pickStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Bold(true)
 )
 
+func status(s string) string    { return dimStyle.Render("• " + s) }
+func success(s string) string   { return okStyle.Render("✓ " + s) }
+func errorLine(s string) string { return errStyle.Render("✗ " + s) }
+func hint(s string) string      { return dimStyle.Render(s) }
+
 func (m *Model) View() string {
+	return truncate(m.view(), m.contentWidth())
+}
+
+func (m *Model) view() string {
 	switch m.stage {
 	case stageInput:
-		return m.box(
-			header("mchost — CurseForge server packs"),
-			"Paste a CurseForge modpack URL, slug, or project id:\n\n"+m.input.View(),
-			help("enter confirm · ctrl+c quit"),
-		)
-	case stageListing:
-		return m.box(
-			header("mchost — CurseForge server packs"),
-			m.spinner.View()+" resolving modpack and listing files…",
+		return strings.Join([]string{
+			titleStyle.Render("mchost — CurseForge server packs"),
 			"",
-		)
+			"Paste a modpack URL, slug, or project id:",
+			m.input.View(),
+			"",
+			hint("enter to resolve · ctrl+c to quit"),
+		}, "\n")
 	case stageSelect:
-		return m.list.View()
-	case stageFetching:
-		return m.box(
-			header(m.list.Title),
-			m.spinner.View()+" locating server pack for "+m.selected.DisplayName+"…",
-			"",
-		)
+		return m.selectView()
 	case stageTarget:
-		body := fmt.Sprintf("Extract %s\n\n  (1) current directory:  %s\n  (2) new subdirectory:   %s",
-			m.server.FileName, mustGetwd(), m.subdir.Placeholder)
-		return m.box(header(m.list.Title), body, help("1/2 choose · q quit"))
+		return m.targetView()
 	case stageSubdir:
-		return m.box(
-			header(m.list.Title),
-			"Name the subdirectory:\n\n"+m.subdir.View(),
-			help("enter confirm · ctrl+c quit"),
-		)
-	case stageDownload:
-		total := m.downloadTotal
-		if total <= 0 {
-			total = 1
-		}
-		ratio := float64(m.downloaded) / float64(total)
-		if ratio > 1 {
-			ratio = 1
-		}
-		body := fmt.Sprintf("Downloading %s\n\n%s\n\n%s / %s",
-			m.server.FileName, m.progress.ViewAs(ratio), humanSize(m.downloaded), humanSize(total))
-		return m.box(header(m.list.Title), body, "")
-	case stageExtract:
-		return m.box(
-			header(m.list.Title),
-			m.spinner.View()+" extracting into "+m.dest+"…",
+		return strings.Join([]string{
+			"Extract to a new subdirectory:",
+			m.subdir.View(),
 			"",
-		)
-	case stageDone:
-		return m.box(
-			header(m.list.Title),
-			successStyle.Render("✓ Installed server pack into:\n")+m.result,
-			help("press any key to quit"),
-		)
-	case stageError:
-		return m.box(
-			header("mchost"),
-			errorStyle.Render("✗ "+m.err.Error()),
-			help("press any key to quit"),
-		)
+			hint("enter to confirm · esc to go back"),
+		}, "\n")
+	case stageDownload:
+		return m.downloadView()
 	}
 	return ""
 }
 
-func (m *Model) box(parts ...string) string {
-	width := m.contentWidth()
-	var kept []string
-	for _, p := range parts {
-		if p != "" {
-			kept = append(kept, truncate(p, width))
+func (m *Model) selectView() string {
+	var b strings.Builder
+	b.WriteString("filter: ")
+	b.WriteString(m.filter)
+	b.WriteString(pickStyle.Render("▌"))
+	b.WriteString("\n")
+	b.WriteString(hint("type to filter · ↑/↓ select · enter confirm · esc clears filter"))
+	b.WriteString("\n\n")
+
+	if len(m.filtered) == 0 {
+		b.WriteString(dimStyle.Render("  no matching versions"))
+		b.WriteString("\n")
+	} else {
+		width := m.contentWidth()
+		vis := m.visibleItems()
+		end := m.offset + vis
+		if end > len(m.filtered) {
+			end = len(m.filtered)
+		}
+		for i := m.offset; i < end; i++ {
+			row := m.rowLine(m.filtered[i], i == m.cursor, width)
+			b.WriteString(row)
+			b.WriteString("\n")
 		}
 	}
-	return lipgloss.NewStyle().Width(m.boxWidth()).Padding(1, 2).Render(strings.Join(kept, "\n\n"))
+
+	b.WriteString("\n")
+	b.WriteString(hint(fmt.Sprintf("  %d of %d", len(m.filtered), len(m.all))))
+	return b.String()
 }
 
-// frameWidth is the total width the box may occupy, capped for readability.
-func (m *Model) frameWidth() int {
+func (m *Model) rowLine(f curseforge.File, selected bool, width int) string {
+	prefix := "  "
+	if selected {
+		prefix = "> "
+	}
+	meta := fmt.Sprintf("%10s  %s", humanSize(f.FileLength), f.DateCreated.Format("2006-01-02"))
+	nameWidth := maxInt(width-ansi.StringWidth(prefix)-ansi.StringWidth(meta)-2, 8)
+	name := truncate(f.DisplayName, nameWidth)
+	line := prefix + padRight(name, nameWidth) + "  " + meta
+	line = truncate(line, width)
+	if selected {
+		return pickStyle.Render(line)
+	}
+	return line
+}
+
+func (m *Model) targetView() string {
+	options := []string{
+		"(1) current directory:  " + mustGetwd(),
+		"(2) new subdirectory:   " + m.subdir.Placeholder,
+	}
+	var b strings.Builder
+	b.WriteString("Extract " + m.server.FileName + " to:\n\n")
+	for i, opt := range options {
+		line := "  " + truncate(opt, m.contentWidth()-2)
+		if i == m.targetCursor {
+			line = pickStyle.Render("> " + truncate(opt, m.contentWidth()-2))
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(hint("↑/↓ select · enter confirm · esc quit"))
+	return b.String()
+}
+
+func (m *Model) downloadView() string {
+	ratio := 0.0
+	if m.downloadTotal > 0 {
+		ratio = float64(m.downloaded) / float64(m.downloadTotal)
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	return m.progress.ViewAs(ratio) + sizeSuffix(m.downloaded, m.downloadTotal)
+}
+
+func (m *Model) resizeProgress() {
+	suffix := sizeSuffix(0, m.downloadTotal)
+	m.progress.Width = maxInt(m.contentWidth()-ansi.StringWidth(suffix), 10)
+}
+
+// sizeSuffix renders "  220.7 MB / 497.4 MB" with a stable width, so the bar
+// does not jitter as the downloaded size grows.
+func sizeSuffix(done, total int64) string {
+	t := humanSize(total)
+	d := humanSize(done)
+	if pad := ansi.StringWidth(t) - ansi.StringWidth(d); pad > 0 {
+		d = strings.Repeat(" ", pad) + d
+	}
+	return "  " + d + " / " + t
+}
+
+// contentWidth is the usable text width, capped for readability.
+func (m *Model) contentWidth() int {
 	w := m.width
 	if w <= 0 {
 		w = 80
@@ -476,18 +605,23 @@ func (m *Model) frameWidth() int {
 	if w > 90 {
 		w = 90
 	}
-	return w
+	return maxInt(w, 20)
 }
 
-// contentWidth is the usable text width inside the box.
-func (m *Model) contentWidth() int {
-	return maxInt(m.frameWidth()-4, 1)
-}
-
-// boxWidth is the value to give lipgloss Width: it counts horizontal padding as
-// part of the width, so the padding must be added back.
-func (m *Model) boxWidth() int {
-	return m.contentWidth() + 4
+// visibleItems is how many list rows fit on screen.
+func (m *Model) visibleItems() int {
+	h := m.height
+	if h <= 0 {
+		h = 24
+	}
+	v := h - 8
+	if v < 5 {
+		v = 5
+	}
+	if v > 15 {
+		v = 15
+	}
+	return v
 }
 
 // truncate clips every line to width so nothing can wrap mid-render.
@@ -499,42 +633,11 @@ func truncate(s string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func header(s string) string { return headerStyle.Render(s) }
-func help(s string) string   { return helpStyle.Render(s) }
-
-// item adapts a CurseForge file to the bubbletea list.
-type item struct{ f curseforge.File }
-
-func (i item) Title() string       { return i.f.DisplayName }
-func (i item) Description() string { return describe(i.f) }
-func (i item) FilterValue() string { return i.f.FileName + " " + i.f.DisplayName }
-
-func describe(f curseforge.File) string {
-	return fmt.Sprintf("%s · %s · %s", humanSize(f.FileLength), releaseName(f.ReleaseType), f.DateCreated.Format("2006-01-02"))
-}
-
-func releaseName(t int) string {
-	switch t {
-	case 2:
-		return "beta"
-	case 3:
-		return "alpha"
-	default:
-		return "release"
+func padRight(s string, w int) string {
+	if n := ansi.StringWidth(s); n < w {
+		return s + strings.Repeat(" ", w-n)
 	}
-}
-
-func humanSize(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%d B", n)
-	}
-	div, exp := int64(unit), 0
-	for v := n / unit; v >= unit; v /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
+	return s
 }
 
 func defaultDirName(ref curseforge.Reference, client, server curseforge.File) string {
@@ -564,7 +667,23 @@ func sanitize(s string) string {
 	repl := strings.NewReplacer("/", "-", "\\", "-", ":", "-", "*", "-", "?", "-", "\"", "-", "<", "-", ">", "-", "|", "-")
 	s = repl.Replace(s)
 	s = strings.Join(strings.Fields(s), "-")
+	s = dashRun.ReplaceAllString(s, "-")
 	return strings.ToLower(strings.Trim(s, "-"))
+}
+
+var dashRun = regexp.MustCompile(`-+`)
+
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func mustGetwd() string {

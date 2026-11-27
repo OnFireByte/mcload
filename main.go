@@ -16,11 +16,14 @@ func main() {
 	}
 
 	m := tui.New(ref)
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m)
 	m.SetProgram(p)
 
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "mchost:", err)
+		os.Exit(1)
+	}
+	if err := m.Err(); err != nil {
 		os.Exit(1)
 	}
 }
